@@ -226,3 +226,112 @@ describe('EventsClientExtension.subscribe', () => {
         expect(callsTo(calls, 'events/list')).toHaveLength(2);
     });
 });
+
+describe('EventsClientExtension.poll', () => {
+    it('refuses calls before attach or when the server lacks the extension or is legacy', async () => {
+        const unattached = new EventsClientExtension();
+        await expect(unattached.poll({ name: 'tick' })).rejects.toThrow(
+            "No client was constructed with this EventsClientExtension; pass it in the client's extensions option before events/poll"
+        );
+
+        for (const setup of [{ capabilities: {} }, { revision: LEGACY }] as const) {
+            const { events, calls } = await connectEvents({ 'events/poll': quietPoll }, setup);
+            await expect(events.poll({ name: 'tick' })).rejects.toMatchObject({ code: SdkErrorCode.CapabilityNotSupported });
+            expect(callsTo(calls, 'events/poll')).toEqual([]);
+        }
+    });
+
+    it('sends one events/poll request and returns the page as the server answered it', async () => {
+        const page = { events: [occurrence('e1')], cursor: 'c1', truncated: false, hasMore: true, nextPollMs: 30_000 };
+        const { events, calls } = await connectEvents({ 'events/poll': () => page });
+
+        const result = await events.poll({
+            name: 'tick',
+            arguments: { repo: 'a/b' },
+            cursor: null,
+            maxAgeMs: 60_000,
+            maxEvents: 10
+        });
+
+        expect(result).toMatchObject(page);
+        expect(callsTo(calls, 'events/poll')).toHaveLength(1);
+        expect(callsTo(calls, 'events/poll')[0]!.params).toMatchObject({
+            name: 'tick',
+            arguments: { repo: 'a/b' },
+            cursor: null,
+            maxAgeMs: 60_000,
+            maxEvents: 10
+        });
+    });
+
+    it('mirrors x-mcp-header arguments from cached events/list and retries once on -32020 when uncached or stale', async () => {
+        const annotated = descriptor('issue.opened', {
+            inputSchema: { type: 'object', properties: { repo: { type: 'string', 'x-mcp-header': 'Repo' } } }
+        });
+        const pollHandler: Handler = (_params, call) => {
+            if (call.headers['Mcp-Param-Repo'] !== 'a/b') throw new RpcError(-32_020, 'Mcp-Param-Repo header mismatch');
+            return { events: [occurrence('e1', 'issue.opened')], cursor: '1', truncated: false, hasMore: false, nextPollMs: 30_000 };
+        };
+
+        // Cached descriptor: sends Mcp-Param-Repo on the first events/poll.
+        const cached = await connectEvents({ 'events/list': listing(annotated), 'events/poll': pollHandler });
+        await cached.events.list();
+        const cachedPage = await cached.events.poll({ name: 'issue.opened', arguments: { repo: 'a/b' }, cursor: null });
+        expect(cachedPage).toMatchObject({ cursor: '1', hasMore: false, nextPollMs: 30_000 });
+        expect(callsTo(cached.calls, 'events/poll').map(call => call.headers['Mcp-Param-Repo'])).toEqual(['a/b']);
+
+        // Uncached descriptor: recovers from -32020 by listing once and retrying with Mcp-Param-Repo.
+        const cold = await connectEvents({ 'events/list': listing(annotated), 'events/poll': pollHandler });
+        const coldPage = await cold.events.poll({ name: 'issue.opened', arguments: { repo: 'a/b' }, cursor: null });
+        expect(coldPage).toMatchObject({ cursor: '1', hasMore: false });
+        expect(cold.calls.map(call => call.method)).toEqual(['events/poll', 'events/list', 'events/poll']);
+        expect(callsTo(cold.calls, 'events/poll').map(call => call.headers['Mcp-Param-Repo'])).toEqual([undefined, 'a/b']);
+    });
+
+    it('rejects with -32020 in a browser without listing again', async () => {
+        const annotated = descriptor('issue.opened', {
+            inputSchema: { type: 'object', properties: { repo: { type: 'string', 'x-mcp-header': 'Repo' } } }
+        });
+        const { events, calls } = await connectEvents({
+            'events/list': listing(annotated),
+            'events/poll': (_params, call) => {
+                if (call.headers['Mcp-Param-Repo'] !== 'a/b') throw new RpcError(-32_020, 'Mcp-Param-Repo header mismatch');
+                return quietPoll(_params, call);
+            }
+        });
+        await events.list();
+        vi.stubGlobal('window', {});
+        vi.stubGlobal('document', {});
+
+        const error = await events
+            .poll({ name: 'issue.opened', arguments: { repo: 'a/b' }, cursor: null })
+            .catch((error_: unknown) => error_);
+        expect(error).toBeInstanceOf(ProtocolError);
+        expect(error).toMatchObject({ code: -32_020 });
+        expect(calls.map(call => call.method)).toEqual(['events/list', 'events/poll']);
+        expect(callsTo(calls, 'events/poll')[0]!.headers).toEqual({});
+    });
+
+    it('turns events error codes into EventsError and preserves other ProtocolErrors', async () => {
+        const { events } = await connectEvents({
+            'events/poll': script(new RpcError(-32_024, 'Forbidden', { reason: 'denied' }), new RpcError(-32_603, 'boom'))
+        });
+        const forbidden = await events.poll({ name: 'tick' }).catch((error_: unknown) => error_);
+        expect(forbidden).toBeInstanceOf(EventsError);
+        expect(forbidden).toMatchObject({ kind: 'forbidden', code: -32_024, data: { reason: 'denied' } });
+
+        const internal = await events.poll({ name: 'tick' }).catch((error_: unknown) => error_);
+        expect(internal).toBeInstanceOf(ProtocolError);
+        expect(internal).not.toBeInstanceOf(EventsError);
+        expect(internal).toMatchObject({ code: -32_603, message: 'boom' });
+    });
+
+    it('forwards RequestOptions such as signal', async () => {
+        const { events, calls } = await connectEvents({ 'events/poll': quietPoll });
+        const controller = new AbortController();
+        controller.abort(new Error('cancelled'));
+
+        await expect(events.poll({ name: 'tick' }, { signal: controller.signal })).rejects.toThrow();
+        expect(callsTo(calls, 'events/poll')).toEqual([]);
+    });
+});

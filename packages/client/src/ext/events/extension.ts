@@ -1,5 +1,18 @@
-import type { DeliveryMode, EventDescriptor, ListEventsResult } from '@modelcontextprotocol/core/ext/events';
-import { EVENTS_EXTENSION_ID, EVENTS_LIST_METHOD, eventsCapabilityOf } from '@modelcontextprotocol/core/ext/events';
+import type {
+    DeliveryMode,
+    EventDescriptor,
+    ListEventsResult,
+    PollEventsRequestParams,
+    PollEventsResult
+} from '@modelcontextprotocol/core/ext/events';
+import {
+    EVENTS_EXTENSION_ID,
+    EVENTS_LIST_METHOD,
+    EVENTS_POLL_METHOD,
+    eventsCapabilityOf,
+    PollEventsResultSchema
+} from '@modelcontextprotocol/core/ext/events';
+import type { RequestOptions } from '@modelcontextprotocol/core-internal';
 import { EventsError } from '@modelcontextprotocol/core-internal/ext/events';
 import { SdkError, SdkErrorCode } from '@modelcontextprotocol/core-internal/public';
 
@@ -140,6 +153,23 @@ export class EventsClientExtension implements ClientExtension {
      */
     async list(params: { cursor?: string } = {}): Promise<ListEventsResult> {
         return this.#require(EVENTS_LIST_METHOD).list(params.cursor);
+    }
+
+    /**
+     * Polls an event type once (`events/poll`) and returns the page as the
+     * server answered it, adding `Mcp-Param` headers for any `x-mcp-header`
+     * arguments from the last `events/list`. On a `-32020`, lists the event
+     * types again and retries once, except in a browser, which sends none.
+     *
+     * @throws {EventsError} when the server refuses the request.
+     * @throws {SdkError} `CapabilityNotSupported` when {@linkcode EventsClientExtension.supported} is `false`.
+     * @throws {ProtocolError} `-32020` when the server rejects the `Mcp-Param` headers again after a re-list, or
+     *   without a re-list in a browser, or `-32601` when it does not serve the method.
+     */
+    async poll(params: PollEventsRequestParams, options?: RequestOptions): Promise<PollEventsResult> {
+        const connection = this.#require(EVENTS_POLL_METHOD);
+        const mirror = { name: params.name, ...(params.arguments !== undefined && { arguments: params.arguments }) };
+        return connection.request(EVENTS_POLL_METHOD, params, PollEventsResultSchema, mirror, options);
     }
 
     /**
