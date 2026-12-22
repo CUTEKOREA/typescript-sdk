@@ -1712,6 +1712,156 @@ describe('OAuth Authorization', () => {
             expect(prmCalls).toHaveLength(1);
             expect(prmCalls[0]![0].toString()).toBe(cachedPrmUrl);
         });
+
+        it('persists requestedScope in discoveryState across redirect and saves it when sign-in token response omits scope (#3408)', async () => {
+            let discovery: OAuthDiscoveryState | undefined;
+            let verifier = '';
+            let savedTokens: StoredOAuthTokens | undefined;
+            const provider = createMockProvider({
+                discoveryState: () => discovery,
+                saveDiscoveryState: s => {
+                    discovery = s;
+                },
+                saveCodeVerifier: v => {
+                    verifier = v;
+                },
+                codeVerifier: () => verifier,
+                tokens: () => savedTokens,
+                saveTokens: t => {
+                    savedTokens = t;
+                }
+            });
+
+            mockFetch.mockImplementation(url => {
+                const urlString = url.toString();
+                if (urlString.includes('/.well-known/oauth-protected-resource')) {
+                    return Promise.resolve({ ok: true, status: 200, json: async () => validResourceMetadata });
+                }
+                if (urlString.includes('/.well-known/oauth-authorization-server')) {
+                    return Promise.resolve({ ok: true, status: 200, json: async () => validAuthMetadata });
+                }
+                if (urlString.includes('/token')) {
+                    // RFC 6749 §5.1: AS omits `scope` when it granted the requested scope.
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        json: async () => ({ access_token: 'tok-1', token_type: 'Bearer', expires_in: 3600 })
+                    });
+                }
+                return Promise.reject(new Error(`Unexpected fetch: ${urlString}`));
+            });
+
+            // 1. Sign-in redirect leg requests `mcp`.
+            await expect(auth(provider, { serverUrl: 'https://resource.example.com', scope: 'mcp' })).resolves.toBe('REDIRECT');
+            expect(discovery?.requestedScope).toBe('mcp');
+
+            // 2. Callback leg runs with no `scope` option (e.g., fresh transport after redirect); token response omits `scope`.
+            await expect(auth(provider, { serverUrl: 'https://resource.example.com', authorizationCode: 'code-1' })).resolves.toBe(
+                'AUTHORIZED'
+            );
+            expect(savedTokens?.scope).toBe('mcp');
+
+            // 3. Step-up computes union with the saved `mcp`, updates requestedScope, and saves `mcp orders:read` on scope-less response.
+            const stepUpScope = computeScopeUnion(savedTokens?.scope, 'orders:read');
+            expect(stepUpScope).toBe('mcp orders:read');
+            await expect(
+                auth(provider, { serverUrl: 'https://resource.example.com', scope: stepUpScope, forceReauthorization: true })
+            ).resolves.toBe('REDIRECT');
+            expect(discovery?.requestedScope).toBe('mcp orders:read');
+
+            await expect(auth(provider, { serverUrl: 'https://resource.example.com', authorizationCode: 'code-2' })).resolves.toBe(
+                'AUTHORIZED'
+            );
+            expect(savedTokens?.scope).toBe('mcp orders:read');
+        });
+
+        it('prefers the token response scope over discoveryState.requestedScope when the server returns one (#3408)', async () => {
+            let discovery: OAuthDiscoveryState | undefined;
+            let verifier = '';
+            let savedTokens: StoredOAuthTokens | undefined;
+            const provider = createMockProvider({
+                discoveryState: () => discovery,
+                saveDiscoveryState: s => {
+                    discovery = s;
+                },
+                saveCodeVerifier: v => {
+                    verifier = v;
+                },
+                codeVerifier: () => verifier,
+                tokens: () => savedTokens,
+                saveTokens: t => {
+                    savedTokens = t;
+                }
+            });
+
+            mockFetch.mockImplementation(url => {
+                const urlString = url.toString();
+                if (urlString.includes('/.well-known/oauth-protected-resource')) {
+                    return Promise.resolve({ ok: true, status: 200, json: async () => validResourceMetadata });
+                }
+                if (urlString.includes('/.well-known/oauth-authorization-server')) {
+                    return Promise.resolve({ ok: true, status: 200, json: async () => validAuthMetadata });
+                }
+                if (urlString.includes('/token')) {
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        json: async () => ({ access_token: 'tok-1', token_type: 'Bearer', scope: 'mcp:readonly' })
+                    });
+                }
+                return Promise.reject(new Error(`Unexpected fetch: ${urlString}`));
+            });
+
+            await expect(auth(provider, { serverUrl: 'https://resource.example.com', scope: 'mcp' })).resolves.toBe('REDIRECT');
+            await expect(auth(provider, { serverUrl: 'https://resource.example.com', authorizationCode: 'code-1' })).resolves.toBe(
+                'AUTHORIZED'
+            );
+            expect(savedTokens?.scope).toBe('mcp:readonly');
+        });
+
+        it('clears stale requestedScope in discoveryState when a new authorization requests no scope (#3408)', async () => {
+            let discovery: OAuthDiscoveryState | undefined = {
+                authorizationServerUrl: 'https://auth.example.com',
+                resourceMetadata: { ...validResourceMetadata, scopes_supported: undefined },
+                authorizationServerMetadata: validAuthMetadata,
+                requestedScope: 'stale:scope'
+            };
+            let verifier = '';
+            let savedTokens: StoredOAuthTokens | undefined;
+            const provider = createMockProvider({
+                discoveryState: () => discovery,
+                saveDiscoveryState: s => {
+                    discovery = s;
+                },
+                saveCodeVerifier: v => {
+                    verifier = v;
+                },
+                codeVerifier: () => verifier,
+                tokens: () => savedTokens,
+                saveTokens: t => {
+                    savedTokens = t;
+                }
+            });
+
+            mockFetch.mockImplementation(url => {
+                if (url.toString().includes('/token')) {
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        json: async () => ({ access_token: 'tok-2', token_type: 'Bearer' })
+                    });
+                }
+                return Promise.reject(new Error(`Unexpected fetch: ${url.toString()}`));
+            });
+
+            await expect(auth(provider, { serverUrl: 'https://resource.example.com' })).resolves.toBe('REDIRECT');
+            expect(discovery?.requestedScope).toBeUndefined();
+
+            await expect(auth(provider, { serverUrl: 'https://resource.example.com', authorizationCode: 'code-2' })).resolves.toBe(
+                'AUTHORIZED'
+            );
+            expect(savedTokens?.scope).toBeUndefined();
+        });
     });
 
     describe('selectClientAuthMethod', () => {

@@ -557,6 +557,11 @@ export interface OAuthClientProvider {
 export interface OAuthDiscoveryState extends OAuthServerInfo {
     /** The URL at which the protected resource metadata was found, if available. */
     resourceMetadataUrl?: string;
+    /**
+     * The `scope` sent on the authorization request, preserved across the redirect so
+     * {@linkcode auth} can record it when the token response omits `scope` (RFC 6749 §5.1).
+     */
+    requestedScope?: string;
 }
 
 export type AuthResult = 'AUTHORIZED' | 'REDIRECT';
@@ -1232,7 +1237,8 @@ async function authInternal(
                 authorizationServerUrl: String(authorizationServerUrl),
                 resourceMetadataUrl: effectiveResourceMetadataUrl?.toString(),
                 resourceMetadata,
-                authorizationServerMetadata: metadata
+                authorizationServerMetadata: metadata,
+                ...(cachedState.requestedScope !== undefined && { requestedScope: cachedState.requestedScope })
             });
         }
     } else {
@@ -1408,7 +1414,9 @@ async function authInternal(
             fetchFn
         });
 
-        await provider.saveTokens({ ...tokens, issuer }, infoCtx);
+        // RFC 6749 §5.1: an AS may omit `scope` when it granted the requested scope.
+        const fallbackScope = authorizationCode === undefined ? resolvedScope : cachedState?.requestedScope;
+        await provider.saveTokens({ ...tokens, ...(!tokens.scope && fallbackScope && { scope: fallbackScope }), issuer }, infoCtx);
         return 'AUTHORIZED';
     }
 
@@ -1487,6 +1495,16 @@ async function authInternal(
         resource,
         skipOfflineAccessConsentPrompt: provider.skipOfflineAccessConsentPrompt
     });
+
+    if (resolvedScope !== cachedState?.requestedScope) {
+        await provider.saveDiscoveryState?.({
+            authorizationServerUrl: String(authorizationServerUrl),
+            resourceMetadataUrl: effectiveResourceMetadataUrl?.toString(),
+            resourceMetadata,
+            authorizationServerMetadata: metadata,
+            ...(resolvedScope !== undefined && { requestedScope: resolvedScope })
+        });
+    }
 
     await provider.saveCodeVerifier(codeVerifier);
     await provider.redirectToAuthorization(authorizationUrl);
